@@ -1,0 +1,14 @@
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+.venv/
+data/
+runs/
+*.o
+*.gc??
+coverage.info
+examples/**/test_runner*
+examples/demo_calculator/tests/*.cpp
