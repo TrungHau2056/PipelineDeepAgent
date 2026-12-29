@@ -206,7 +206,7 @@ class RequireToolCallMiddleware(AgentMiddleware):
     """Send a stage back to work if it stops before producing its deliverable.
 
     A stage's output is a tool call (writing the test file, submitting the
-    audit), and the model sometimes ends its turn with prose instead. It is
+    coverage result), and the model sometimes ends its turn with prose instead. It is
     pushed back at most `max_nudges` times; after that the stage ends and the
     pipeline records what is missing.
     """

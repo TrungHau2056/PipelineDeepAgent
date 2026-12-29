@@ -1,7 +1,7 @@
 [project]
 name = "pipeline-deep-agent"
 version = "0.1.0"
-description = "Fixed analyze-solve-generate-fix-audit pipeline that writes unit tests"
+description = "Fixed analyze-generate-fix-coverage-solve pipeline that writes unit tests"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

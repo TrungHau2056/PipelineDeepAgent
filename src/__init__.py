@@ -1,4 +1,4 @@
-"""Fixed test-generation pipeline: analyze -> solve -> generate -> fix -> audit."""
+"""Fixed test-generation pipeline: analyze -> generate -> fix -> coverage (-> solve -> generate ...)."""
 
 from src.pipeline import create_pipeline
 

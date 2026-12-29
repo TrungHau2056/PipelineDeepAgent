@@ -64,10 +64,10 @@ def run(pipeline, task: str, output_path: str, recursion_limit: int) -> dict:
                 record = values["records"][0]
                 print(f"== {stage} (round {record['round']}) done: "
                       f"{record['total_tokens']:,} tokens, {record['duration_s']}s", flush=True)
-                if values.get("audit"):
-                    audit = values["audit"]
-                    print(f"   {audit['status']}, line coverage {audit['line_coverage_pct']}%, "
-                          f"tests passing: {audit['tests_passing']}", flush=True)
+                if values.get("coverage_result"):
+                    result = values["coverage_result"]
+                    print(f"   {result['status']}, line coverage {result['line_coverage_pct']}%, "
+                          f"tests passing: {result['tests_passing']}", flush=True)
     except Exception as exc:  # noqa: BLE001 - reported in the result, which is still saved
         state["stop_reason"] = "error"
         state["error"] = f"{type(exc).__name__}: {exc}"[:1000]
@@ -84,13 +84,13 @@ def main() -> int:
                         help="The one test file to write, relative to the project "
                              "(default: the generator chooses).")
     parser.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS,
-                        help="At most this many generate-fix-audit rounds.")
+                        help="At most this many generate-fix-coverage rounds.")
     parser.add_argument("--patience", type=int, default=DEFAULT_PATIENCE,
                         help="Stop after this many rounds in a row without improvement.")
     parser.add_argument("--recursion-limit", type=int, default=DEFAULT_RECURSION_LIMIT,
                         help="LangGraph step budget of each stage run (about 3 per tool call).")
     parser.add_argument("--save", default="",
-                        help="Write the run (reports, audits, tokens per stage) to this JSON file.")
+                        help="Write the run (reports, results, tokens per stage) to this JSON file.")
     args = parser.parse_args()
 
     pipeline = create_pipeline(

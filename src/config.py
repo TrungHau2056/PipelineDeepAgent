@@ -80,7 +80,7 @@ LLM_VERIFY_SSL = os.environ.get("LLM_VERIFY_SSL", "1").strip().lower() not in ("
 # LangGraph counts every node execution as one super-step, and one agent turn
 # costs three of them (model -> TodoListMiddleware.after_model -> tools), so a
 # limit of N allows only about N/3 tool calls. 200 (the LangGraph default) is
-# ~66 tool calls, which the analyze -> solve -> generate -> fix -> measure loop
+# ~66 tool calls, which the analyze -> generate -> fix -> measure -> solve loop
 # exhausts on any non-trivial project. Here the limit applies to each stage run
 # separately; a stage that exhausts it ends the pipeline (stage_budget_exhausted).
 #

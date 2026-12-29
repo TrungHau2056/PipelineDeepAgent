@@ -3,25 +3,32 @@
 Pipeline cố định (static) sinh unit test cho C++, Python và Java:
 
 ```
-analyze -> solve -> generate -> fix -> audit --(dừng?)--> END
-                       ^                 |
-                       +--- vòng tiếp ---+
+analyze -> generate -> fix -> coverage --(dừng?)--> END
+              ^                 |
+              +----- solve <----+  chưa đạt: vòng tiếp
 ```
 
 Không có LLM điều phối. Thứ tự các stage và quyết định lặp là code Python trong
-`src/pipeline.py`. Mỗi stage là một agent riêng, dùng prompt, tool và quyền của
-subagent tương ứng trong `deep-agents-unittest`:
+`src/pipeline.py`. Mỗi stage là một agent riêng, phát triển từ subagent tương ứng trong
+`deep-agents-unittest`; prompt và tool đã sửa cho khớp luồng này. Mỗi việc chỉ có một stage
+lo: `coverage` nói thiếu ở đâu và bị điều kiện nào chặn, `solve` tìm input (stage duy nhất
+có tool Z3), `generate` viết test.
 
 | Stage | Agent gốc | Việc làm | Quyền |
 |---|---|---|---|
 | `analyze` | code-analyzer | Đọc code, liệt kê hàm, nhánh, kiểu, header | chỉ đọc |
-| `solve` | path-solver | Giải điều kiện nhánh bằng Z3 | chỉ đọc |
 | `generate` | test-generator | Viết hoặc mở rộng file test | ghi file, không build |
 | `fix` | test-fixer | Build, chạy, sửa test | đầy đủ |
-| `audit` | coverage-auditor | Đo coverage, nộp kết quả qua `submit_audit` | đầy đủ |
+| `coverage` | coverage-auditor | Đo coverage, nộp kết quả qua `submit_coverage` | đầy đủ |
+| `solve` | path-solver | Giải bằng Z3 các nhánh chặn dòng chưa phủ | chỉ đọc |
 
-`analyze` và `solve` chỉ chạy một lần. Từ vòng 2, `generate` nhận thêm kết quả
-audit (dòng chưa phủ, cần test gì tiếp) và báo cáo của `fix`.
+`analyze` chỉ chạy một lần. Vòng 1, `generate` viết test từ việc đọc code, chưa có
+input từ Z3. Khi `coverage` chưa cho dừng, `solve` giải các nhánh chặn dòng chưa phủ, rồi
+`generate` nhận kết quả đó cùng kết quả của `coverage` và báo cáo của `fix`. Nếu vòng 1 đã đạt thì
+`solve` không chạy lần nào.
+
+Các lần chạy trong `runs/` ngày 24/12/2026 dùng thứ tự cũ (`solve` chạy một lần
+trước `generate`) và gọi stage `coverage` là `audit`, nên không so sánh trực tiếp được với luồng này.
 
 ## Khi nào dừng
 
@@ -35,7 +42,7 @@ audit (dòng chưa phủ, cần test gì tiếp) và báo cáo của `fix`.
 | `no_improvement` | 2 vòng liên tiếp không tốt hơn vòng tốt nhất |
 | `generator_made_no_change` | Vòng 2 trở đi, generator không sửa gì |
 | `no_test_file` | Generator không tạo ra file test |
-| `audit_not_submitted` | Auditor không nộp kết quả sau 2 lần nhắc |
+| `coverage_not_submitted` | Stage `coverage` không nộp kết quả sau 2 lần nhắc |
 | `toolchain_missing`, `unmeasurable` | Không đo được coverage |
 | `stage_budget_exhausted:<stage>` | Stage dùng hết số bước |
 | `error` | Lỗi khác, ví dụ mất kết nối LLM; chi tiết ở trường `error` |
@@ -71,14 +78,15 @@ docker run --rm --entrypoint python -v "${PWD}:/app" -w /app deepagents-bench `
 Tuỳ chọn khác: `--max-rounds`, `--patience`, `--recursion-limit` (số bước cho
 **mỗi** lần chạy một stage).
 
-File `--save` chứa báo cáo từng stage, `history` (audit mỗi vòng), `records`
+File `--save` chứa báo cáo từng stage, `history` (kết quả coverage mỗi vòng), `records`
 (token, thời gian, tool đã gọi của từng stage) và `stop_reason`.
 
 ## Khi so sánh với deep agent
 
+- Prompt và tool đã khác bản gốc, nên chênh lệch đo được đến từ cả luồng lẫn prompt.
 - `total_tokens` ở đây tính mọi lời gọi LLM. Bên `deep-agents-unittest`, trường
   tương đương là `all_total_tokens`; `total_tokens` bên đó chỉ tính orchestrator.
-- Coverage trong `history` do auditor báo cáo và chỉ dùng để điều khiển vòng lặp.
+- Coverage trong `history` do stage `coverage` báo cáo và chỉ dùng để điều khiển vòng lặp.
   Số liệu báo cáo nên đo lại độc lập trên file test cuối.
 - Tool `coverage_report` có thêm `start_line`/`end_line` để đo riêng một hàm. Bản
   gốc không có, và chỉ liệt kê 40 dòng chưa phủ đầu tiên của mỗi file.

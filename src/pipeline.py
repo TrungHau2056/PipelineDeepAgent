@@ -1,13 +1,16 @@
 """The fixed pipeline.
 
-    analyze -> solve -> generate -> fix -> audit --(stop?)--> END
-                           ^                  |
-                           +---- next round --+
+    analyze -> generate -> fix -> coverage --(stop?)--> END
+                  ^                 |
+                  +----- solve <----+  next round
+
+The first round writes tests from the source alone. `solve` (Z3) runs only when
+the coverage result does not end the run, and only on the branches that guard its gaps.
 
 There is no orchestrator model: the order of stages and the decision to loop are
-plain Python. Each stage is a fresh agent with the prompt, tools, middleware and
-permissions the matching subagent has in deep-agents-unittest, so the two systems
-differ in who controls the flow. Stages share only the reports kept in the state.
+plain Python. Each stage is a fresh agent derived from a subagent of
+deep-agents-unittest, with prompts and tools adapted to this flow: only `solve` has
+the Z3 tools. Stages share only the reports kept in the state.
 """
 
 import operator
@@ -52,7 +55,7 @@ from src.tools import (
     make_coverage_tools,
     make_symbolic_tools,
 )
-from src.tools.audit import read_audit, submit_audit
+from src.tools.coverage_result import read_coverage, submit_coverage
 
 # deepagents adds an unrestricted `general-purpose` subagent to every agent,
 # which would let a stage route around its role guard. Process-wide, additive.
@@ -61,7 +64,7 @@ register_harness_profile(
     HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)),
 )
 
-STAGES = ("analyze", "solve", "generate", "fix", "audit")
+STAGES = ("analyze", "generate", "fix", "coverage", "solve")
 
 
 class PipelineState(TypedDict, total=False):
@@ -73,25 +76,25 @@ class PipelineState(TypedDict, total=False):
     solution: str
     generation: str
     fix_report: str
-    audit: dict
+    coverage_result: dict
     # Control
     round: int           # generation rounds started
-    history: Annotated[list[dict], operator.add]  # one accepted audit per round
+    history: Annotated[list[dict], operator.add]  # one accepted coverage result per round
     records: Annotated[list[dict], operator.add]  # one entry per stage run: cost and calls
     stop_reason: str     # set when the pipeline must end
 
 
-def _score(audit: dict) -> tuple:
-    """Orders audits: no measurement < measured with failing tests < all passing."""
-    if audit["status"] != "measured":
+def _score(result: dict) -> tuple:
+    """Orders results: no measurement < measured with failing tests < all passing."""
+    if result["status"] != "measured":
         return (-1, 0.0)
-    return (int(audit["tests_passing"]), audit["line_coverage_pct"])
+    return (int(result["tests_passing"]), result["line_coverage_pct"])
 
 
 def decide_stop(
     history: list[dict], *, coverage_target: float, max_rounds: int, patience: int
 ) -> str:
-    """Why the loop must end after the latest audit, or "" to run another round."""
+    """Why the loop must end after the latest coverage result, or "" to run another round."""
     last = history[-1]
     if last["status"] in ("toolchain_missing", "unmeasurable"):
         return last["status"]
@@ -116,9 +119,10 @@ def decide_stop(
 
 def _stage_input(state: PipelineState, stage: str, instruction: str, *sections) -> str:
     parts = [
-        f"You are the `{stage}` stage of a fixed pipeline: analyze -> solve -> generate "
-        "-> fix -> audit. Do only your own stage's work; your final message is all that "
-        "later stages see of it.",
+        f"You are the `{stage}` stage of a fixed pipeline: analyze -> generate -> fix -> "
+        "coverage, then, while the result is short of the target, solve -> generate -> fix -> "
+        "coverage again. Do only your own stage's work; your final message is all that later "
+        "stages see of it.",
         f"## Overall request (shared by all stages)\n{state['task']}",
         *(f"## {title}\n{body}" for title, body in sections if body),
         f"## Your stage\n{instruction}",
@@ -126,60 +130,63 @@ def _stage_input(state: PipelineState, stage: str, instruction: str, *sections) 
     return "\n\n".join(parts)
 
 
-def _format_audit(audit: dict) -> str:
-    lines = [f"status: {audit['status']}"]
-    if audit["status"] == "measured":
+def _format_coverage(result: dict) -> str:
+    lines = [f"status: {result['status']}"]
+    if result["status"] == "measured":
         lines += [
-            f"line coverage: {audit['line_coverage_pct']}%",
-            f"all tests passing: {audit['tests_passing']}",
+            f"line coverage: {result['line_coverage_pct']}%",
+            f"all tests passing: {result['tests_passing']}",
         ]
     lines += [
-        f"{label}: {audit[key]}"
-        for key, label in (("uncovered_lines", "uncovered lines"), ("gaps", "gaps to cover next"),
+        f"{label}: {result[key]}"
+        for key, label in (("uncovered_lines", "uncovered lines"), ("gaps", "gaps and their guards"),
                            ("unreachable", "unreachable, do not test"), ("notes", "notes"))
-        if audit[key]
+        if result[key]
     ]
     return "\n".join(lines)
 
 
 def analyze_input(state: PipelineState) -> str:
     return _stage_input(
-        state, "analyze",
-        "Inventory the units the request asks to test. For each: file, exact signature, "
-        "enclosing namespace, access level, line range, branches, the headers and types a "
-        "test needs, how an object of the class is constructed, and existing tests that "
-        "show the project's conventions. State only what you read in the source.",
+        state, "analyze", "Inventory the units the request asks to test, and nothing else."
     )
 
 
 def solve_input(state: PipelineState) -> str:
+    previous = state.get("solution", "")
+    instruction = "Find inputs that reach the gaps in the latest coverage result."
+    if previous:
+        instruction += (
+            " This report replaces your previous one: carry over the dead code it proved, and "
+            "do not repeat an input that was tried and left its gap open."
+        )
     return _stage_input(
-        state, "solve",
-        "Solve the branch inputs of the functions under test, every branch in this one "
-        "pass. If a function has no branches, say so and stop.",
+        state, "solve", instruction,
         ("Report of the analyze stage", state["analysis"]),
+        ("Your report of the previous round", previous),
+        ("Latest coverage result", _format_coverage(state["coverage_result"])),
     )
 
 
 def generate_input(state: PipelineState) -> str:
     where = f" at `{state['output_path']}`" if state.get("output_path") else ""
-    knowledge = (
-        ("Report of the analyze stage", state["analysis"]),
-        ("Report of the solve stage", state["solution"]),
-    )
-    if not state.get("audit"):
+    analysis = ("Report of the analyze stage", state["analysis"])
+    if not state.get("coverage_result"):
         return _stage_input(
-            state, "generate", f"Write the tests{where}, following the request.", *knowledge
+            state, "generate",
+            f"This is round 1. Write the tests{where}, following the request.",
+            analysis,
         )
     return _stage_input(
         state, "generate",
         f"This is round {state['round'] + 1}. The tests{where} already exist: read them, then "
-        "EXTEND them to close the gaps the audit lists (or repair what it says is broken). "
-        "Keep the cases that work and do not rewrite the file from scratch. Do not test "
-        "anything reported unreachable. If no gap can be closed, change nothing and say why.",
-        *knowledge,
+        "EXTEND them to close the gaps in the latest coverage result with the inputs the solve "
+        "stage found, or repair what the coverage stage says is broken. Do not rewrite the file "
+        "from scratch. If no gap can be closed, change nothing and say why.",
+        analysis,
+        ("Latest report of the solve stage", state.get("solution", "")),
         ("Latest report of the fix stage", state["fix_report"]),
-        ("Latest audit", _format_audit(state["audit"])),
+        ("Latest coverage result", _format_coverage(state["coverage_result"])),
     )
 
 
@@ -188,18 +195,18 @@ def fix_input(state: PipelineState) -> str:
     return _stage_input(
         state, "fix",
         f"Build and run the generated tests{where} and repair the test files until they "
-        "pass. In the report give the exact commands that built and ran them: the audit "
-        "stage reuses them.",
+        "pass. In the report give the exact commands that built and ran them: the "
+        "coverage stage reuses them.",
         ("Report of the generate stage", state["generation"]),
     )
 
 
-def audit_input(state: PipelineState, coverage_target: float) -> str:
+def coverage_input(state: PipelineState, coverage_target: float) -> str:
     return _stage_input(
-        state, "audit",
+        state, "coverage",
         f"Measure line coverage of what the request asks to test (target: {coverage_target}%) "
-        "with the current tests, on a fresh build, then call `submit_audit`.",
-        ("Report of the solve stage", state["solution"]),
+        "with the current tests, on a fresh build, then call `submit_coverage`.",
+        ("Latest report of the solve stage", state.get("solution", "")),
         ("Report of the fix stage", state["fix_report"]),
     )
 
@@ -285,7 +292,7 @@ def create_pipeline(
             "solve", prompts.SOLVER_PROMPT, analysis_tools + symbolic_tools, read_only
         ),
         "generate": make_agent(
-            "generate", prompts.GENERATOR_PROMPT, analysis_tools + symbolic_tools, {"execute"},
+            "generate", prompts.GENERATOR_PROMPT, analysis_tools, {"execute"},
             RequireToolCallMiddleware(
                 _wrote_a_file,
                 "You ended your turn without writing anything. Write the tests now with "
@@ -294,12 +301,12 @@ def create_pipeline(
             ),
         ),
         "fix": make_agent("fix", prompts.FIXER_PROMPT, analysis_tools + build_tools, set()),
-        "audit": make_agent(
-            "audit", prompts.AUDITOR_PROMPT,
-            analysis_tools + build_tools + coverage_tools + symbolic_tools + [submit_audit], set(),
+        "coverage": make_agent(
+            "coverage", prompts.COVERAGE_PROMPT,
+            analysis_tools + build_tools + coverage_tools + [submit_coverage], set(),
             RequireToolCallMiddleware(
-                lambda messages: read_audit(messages) is not None,
-                "No audit has been recorded. Call `submit_audit` now with what you measured, "
+                lambda messages: read_coverage(messages) is not None,
+                "No coverage result has been recorded. Call `submit_coverage` now with what you measured, "
                 "or with the status that explains why there is no number.",
             ),
         ),
@@ -345,11 +352,11 @@ def create_pipeline(
         return {**update, "analysis": _final_text(messages)}
 
     def solve(state: PipelineState, config: RunnableConfig):
-        messages, update = run_stage("solve", solve_input(state), 0, config)
+        messages, update = run_stage("solve", solve_input(state), state["round"], config)
         return {**update, "solution": _final_text(messages)}
 
     def generate(state: PipelineState, config: RunnableConfig):
-        first = not state.get("audit")
+        first = not state.get("coverage_result")
         round_ = state.get("round", 0) + 1
         messages, update = run_stage("generate", generate_input(state), round_, config)
         update |= {"round": round_, "generation": _final_text(messages)}
@@ -371,27 +378,27 @@ def create_pipeline(
         messages, update = run_stage("fix", fix_input(state), state["round"], config)
         return {**update, "fix_report": _final_text(messages)}
 
-    def audit(state: PipelineState, config: RunnableConfig):
+    def coverage(state: PipelineState, config: RunnableConfig):
         messages, update = run_stage(
-            "audit", audit_input(state, coverage_target), state["round"], config
+            "coverage", coverage_input(state, coverage_target), state["round"], config
         )
         if update.get("stop_reason"):
             return update
-        verdict = read_audit(messages)
+        verdict = read_coverage(messages)
         if verdict is None:
-            return {**update, "stop_reason": "audit_not_submitted"}
+            return {**update, "stop_reason": "coverage_not_submitted"}
         verdict["round"] = state["round"]
         reason = decide_stop(
             state.get("history", []) + [verdict],
             coverage_target=coverage_target, max_rounds=max_rounds, patience=patience,
         )
-        return {**update, "audit": verdict, "history": [verdict], "stop_reason": reason}
+        return {**update, "coverage_result": verdict, "history": [verdict], "stop_reason": reason}
 
     graph = StateGraph(PipelineState)
-    for name, node in zip(STAGES, (analyze, solve, generate, fix, audit), strict=True):
+    for name, node in zip(STAGES, (analyze, generate, fix, coverage, solve), strict=True):
         graph.add_node(name, node)
     graph.add_edge(START, "analyze")
-    # After the audit the loop goes back to `generate`, never to analyze or solve.
+    # The loop is generate -> fix -> coverage -> solve -> generate; analyze runs once.
     for name, target in zip(STAGES, (*STAGES[1:], "generate"), strict=True):
         graph.add_conditional_edges(
             name,
